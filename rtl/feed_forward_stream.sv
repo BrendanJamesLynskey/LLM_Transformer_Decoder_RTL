@@ -146,7 +146,7 @@ module feed_forward_stream
 
         // Store hidden[ff_idx] = truncate(acc) + b1
         S_L1_STORE: begin
-          hidden[ff_idx] <= to_data(acc >>> FRAC_BITS) + b1_latched;
+          hidden[ff_idx] <= fp_sat_add(to_data(acc >>> FRAC_BITS), b1_latched);   // D4: saturating
           ff_idx    <= ff_idx + 1;
           inner_idx <= 0;
           acc       <= 0;
@@ -176,7 +176,7 @@ module feed_forward_stream
 
         // Store y_out[out_idx] = truncate(acc) + b2
         S_L2_STORE: begin
-          y_out[out_idx] <= to_data(acc >>> FRAC_BITS) + b2[out_idx];
+          y_out[out_idx] <= fp_sat_add(to_data(acc >>> FRAC_BITS), b2[out_idx]);   // D4: saturating
           out_idx   <= out_idx + 1;
           inner_idx <= 0;
           acc       <= 0;

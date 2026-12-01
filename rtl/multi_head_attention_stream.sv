@@ -42,6 +42,7 @@ module multi_head_attention_stream
   output reg signed [D_MODEL-1:0][DATA_WIDTH-1:0] k_cache_wr,
   output reg signed [D_MODEL-1:0][DATA_WIDTH-1:0] v_cache_wr,
   output reg                  cache_wr_en,
+  input                       cache_wr_done,   // kv_cache_bram wr_done: K/V of this token fully written
 
   // KV-cache read interface (element-level)
   output reg [6:0]              kcache_rd_pos,
@@ -79,6 +80,7 @@ module multi_head_attention_stream
   localparam [4:0] S_OUTPUT_PROJ = 16;
   localparam [4:0] S_OPROJ_STORE = 17;
   localparam [4:0] S_DONE = 18;
+  localparam [4:0] S_WAIT_CACHE = 19;   // D1: wait for the KV write before scoring
 
   reg [4:0] state, state_next;
 
@@ -108,14 +110,13 @@ module multi_head_attention_stream
   logic [$clog2(N_HEADS):0] sm_head_idx;
 
   localparam signed [15:0] SCALE_FACTOR = 16'sh0040; // 1/sqrt(16) = 0.25
-  localparam signed [15:0] NEG_INF = -16'sh0800;     // -8.0
 
   // =========================================================================
   // Softmax Unit
   // =========================================================================
   softmax_unit #(.VEC_LEN(MAX_SEQ_LEN)) u_softmax (
     .clk(clk), .rst_n(rst_n),
-    .start(sm_start), .scores(sm_scores_in),
+    .start(sm_start), .valid_len({1'b0, seq_pos} + 8'd1), .scores(sm_scores_in),
     .probs(sm_probs_out), .valid(sm_valid)
   );
 
@@ -254,6 +255,9 @@ module multi_head_attention_stream
           score_acc   <= 0;
         end
 
+        // D1: scoring must not start until the current K/V are in the cache
+        S_WAIT_CACHE: ;
+
         // Pre-issue first k_cache read address
         S_SCORE_ADDR: begin
           dhead_idx <= dhead_idx + 1;
@@ -270,7 +274,8 @@ module multi_head_attention_stream
 
         // Store completed score
         S_SCORE_STORE: begin
-          head_scores[head_idx][pos_idx] <= fp_mul(to_data(score_acc >>> FRAC_BITS), SCALE_FACTOR);
+          // D5: scale by 0.25 in the accumulator (shift by FRAC_BITS + 2), one truncation
+          head_scores[head_idx][pos_idx] <= to_data(score_acc >>> (FRAC_BITS + 2));
           score_acc <= 0;
           dhead_idx <= 0;
 
@@ -291,7 +296,7 @@ module multi_head_attention_stream
             if (t <= (seq_pos))
               sm_scores_in[t] <= head_scores[sm_head_idx][t];
             else
-              sm_scores_in[t] <= NEG_INF;
+              sm_scores_in[t] <= 0;   // D2: unused, softmax_unit only reads 0..seq_pos
           end
           sm_start <= 1'b1;
         end
@@ -391,7 +396,8 @@ module multi_head_attention_stream
                          state_next = S_WRITE_CACHE;
                        else
                          state_next = S_PROJ_ADDR;
-      S_WRITE_CACHE:   state_next = S_SCORE_ADDR;
+      S_WRITE_CACHE:   state_next = S_WAIT_CACHE;
+      S_WAIT_CACHE:    if (cache_wr_done) state_next = S_SCORE_ADDR;
       S_SCORE_ADDR:    state_next = S_SCORE;
       S_SCORE:         if (dhead_idx >= D_HEAD)
                          state_next = S_SCORE_STORE;

@@ -39,6 +39,7 @@ module softmax_unit
   input  logic                              clk,
   input  logic                              rst_n,
   input  logic                              start,
+  input  logic [7:0]                        valid_len,  // D2: softmax covers slots 0..valid_len-1 only (1..VEC_LEN)
   input  logic signed [VEC_LEN-1:0][DATA_WIDTH-1:0] scores,
 
   output reg signed [VEC_LEN-1:0][DATA_WIDTH-1:0] probs,
@@ -74,6 +75,7 @@ module softmax_unit
   reg signed [15:0] exp_vals [VEC_LEN];
   reg signed [31:0]  exp_sum;
   logic [$clog2(VEC_LEN):0] idx;
+  reg   [7:0] len_r;   // valid_len latched at start, clamped to VEC_LEN
 
   // Reciprocal of exp_sum (computed in S_RECIP, used in S_NORMALIZE)
   reg signed [15:0] recip_val;
@@ -90,10 +92,10 @@ module softmax_unit
     else if (x > -16'sh0100)      // x in (-1, 0)
       return 16'sh0100 + x;       // Linear: 1 + x ~ exp(x) near 0  (min: 0x0001 at x=-0.996)
     else if (x > -16'sh0200) begin // x in (-2, -1)
-      result = 16'sh0060 + (x + 16'sh0100) >>> 1; // ~0.375 + 0.5*(x+1)
+      result = 16'sh0060 + ((x + 16'sh0100) >>> 1); // D3: parenthesised; ~0.375 + 0.5*(x+1)
       return (result > 0) ? result : 16'sh0004;    // Clamp to minimum exp
     end else if (x > -16'sh0400) begin // x in (-4, -2)
-      result = 16'sh0020 + (x + 16'sh0200) >>> 2; // ~0.125 + 0.25*(x+2)
+      result = 16'sh0020 + ((x + 16'sh0200) >>> 2); // D3: parenthesised; ~0.125 + 0.25*(x+2)
       return (result > 0) ? result : 16'sh0004;    // Clamp to minimum exp
     end else
       return 16'sh0004;           // ~0.015 for very negative
@@ -171,7 +173,8 @@ module softmax_unit
   // as the second operand of fp_mul (which interprets it as Q8.8):
   //   fp_mul(e, r) = (e * r) >> 8 = e * (65536/S) >> 8 = (e << 8) / S
   // which is exactly the original division formula.
-  function automatic signed [15:0] compute_reciprocal(input logic [15:0] s);
+  function automatic signed [15:0] compute_reciprocal(input logic [31:0] s32);
+    logic [15:0] s;            // D6: full-width sum in, saturated to 16 bits (sum <= 32768, so never saturates)
     logic [4:0]  lz;           // 5 bits: clz16 now returns [4:0]
     logic [15:0] s_norm;
     logic [4:0]  lut_idx;
@@ -184,6 +187,7 @@ module softmax_unit
     logic [4:0]  rshift;       // 5 bits to match lz width
     logic [15:0] result;
 
+    s = (s32 > 32'h0000FFFF) ? 16'hFFFF : s32[15:0];
     if (s <= 16'd1) return 16'sh7FFF;  // Clamp: 1/0 or 1/1 -> max positive
 
     // Step 1: Count leading zeros, normalise
@@ -234,6 +238,7 @@ module softmax_unit
       max_val   <= 0;
       exp_sum   <= 0;
       idx       <= 0;
+      len_r     <= 0;
       valid     <= 1'b0;
       recip_val <= 0;
       for (i = 0; i < VEC_LEN; i = i + 1) begin
@@ -250,11 +255,15 @@ module softmax_unit
           if (start) begin
             max_val <= scores[0];
             idx     <= 1;
+            len_r   <= (valid_len > VEC_LEN) ? VEC_LEN : valid_len;
+            // D2/D6: masked slots have probability exactly 0 (clear stale values from the previous call)
+            for (i = 0; i < VEC_LEN; i = i + 1)
+              probs[i] <= 0;
           end
         end
 
         S_FIND_MAX: begin
-          if (idx < VEC_LEN) begin
+          if (idx < len_r) begin
             if (scores[idx] > max_val)
               max_val <= scores[idx];
             idx <= idx + 1;
@@ -264,7 +273,7 @@ module softmax_unit
         end
 
         S_SUBTRACT_EXP: begin
-          if (idx < VEC_LEN) begin
+          if (idx < len_r) begin
             shifted[idx]  <= scores[idx] - max_val;
             exp_vals[idx] <= approx_exp(scores[idx] - max_val);
             idx <= idx + 1;
@@ -275,7 +284,7 @@ module softmax_unit
         end
 
         S_SUM: begin
-          if (idx < VEC_LEN) begin
+          if (idx < len_r) begin
             exp_sum <= exp_sum + to_acc(exp_vals[idx]);
             idx <= idx + 1;
           end else begin
@@ -285,13 +294,13 @@ module softmax_unit
 
         // Compute reciprocal once (replaces per-element division)
         S_RECIP: begin
-          recip_val <= compute_reciprocal(exp_sum[15:0]);
+          recip_val <= compute_reciprocal(exp_sum);
           idx       <= 0;
         end
 
         // Normalise: probs[i] = fp_mul(exp_vals[i], recip_val)
         S_NORMALIZE: begin
-          if (idx < VEC_LEN) begin
+          if (idx < len_r) begin
             if (exp_sum != 0)
               probs[idx] <= fp_mul(exp_vals[idx], recip_val);
             else
@@ -318,11 +327,11 @@ module softmax_unit
     state_next = state;
     case (state)
       S_IDLE:         if (start) state_next = S_FIND_MAX;
-      S_FIND_MAX:     if (idx >= VEC_LEN) state_next = S_SUBTRACT_EXP;
-      S_SUBTRACT_EXP: if (idx >= VEC_LEN) state_next = S_SUM;
-      S_SUM:          if (idx >= VEC_LEN) state_next = S_RECIP;
+      S_FIND_MAX:     if (idx >= len_r) state_next = S_SUBTRACT_EXP;
+      S_SUBTRACT_EXP: if (idx >= len_r) state_next = S_SUM;
+      S_SUM:          if (idx >= len_r) state_next = S_RECIP;
       S_RECIP:        state_next = S_NORMALIZE;
-      S_NORMALIZE:    if (idx >= VEC_LEN) state_next = S_DONE;
+      S_NORMALIZE:    if (idx >= len_r) state_next = S_DONE;
       S_DONE:         state_next = S_IDLE;
       default:        state_next = S_IDLE;
     endcase

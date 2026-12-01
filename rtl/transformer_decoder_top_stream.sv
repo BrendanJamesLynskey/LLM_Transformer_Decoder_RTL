@@ -135,6 +135,7 @@ module transformer_decoder_top_stream
   logic signed [D_MODEL-1:0][DATA_WIDTH-1:0] k_cache_wr_vec;
   logic signed [D_MODEL-1:0][DATA_WIDTH-1:0] v_cache_wr_vec;
   logic cache_wr_en;
+  logic k_wr_done, v_wr_done;   // KV write complete pulses (D1)
   reg [6:0] kcache_rd_pos, vcache_rd_pos;
   logic [$clog2(D_MODEL)-1:0] kcache_rd_dim, vcache_rd_dim;
   reg signed [15:0] kcache_rd_data, vcache_rd_data;
@@ -211,7 +212,7 @@ module transformer_decoder_top_stream
   kv_cache_bram u_k_cache (
     .clk(clk), .rst_n(rst_n),
     .wr_start(cache_wr_en), .wr_seq_pos(seq_pos), .wr_vec(k_cache_wr_vec),
-    .wr_done(),
+    .wr_done(k_wr_done),
     .rd_pos(kcache_rd_pos), .rd_dim(kcache_rd_dim), .rd_data(kcache_rd_data)
   );
 
@@ -219,7 +220,7 @@ module transformer_decoder_top_stream
   kv_cache_bram u_v_cache (
     .clk(clk), .rst_n(rst_n),
     .wr_start(cache_wr_en), .wr_seq_pos(seq_pos), .wr_vec(v_cache_wr_vec),
-    .wr_done(),
+    .wr_done(v_wr_done),
     .rd_pos(vcache_rd_pos), .rd_dim(vcache_rd_dim), .rd_data(vcache_rd_data)
   );
 
@@ -242,7 +243,7 @@ module transformer_decoder_top_stream
     .ffn_b2(b2_arr),
     .seq_pos(seq_pos),
     .k_cache_wr(k_cache_wr_vec), .v_cache_wr(v_cache_wr_vec),
-    .cache_wr_en(cache_wr_en),
+    .cache_wr_en(cache_wr_en), .cache_wr_done(k_wr_done & v_wr_done),
     .kcache_rd_pos(kcache_rd_pos), .kcache_rd_dim(kcache_rd_dim),
     .kcache_rd_data(kcache_rd_data),
     .vcache_rd_pos(vcache_rd_pos), .vcache_rd_dim(vcache_rd_dim),

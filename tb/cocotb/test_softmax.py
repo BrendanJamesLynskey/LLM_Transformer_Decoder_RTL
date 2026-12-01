@@ -49,6 +49,7 @@ async def reset_dut(dut):
     """Apply reset."""
     dut.rst_n.value = 0
     dut.start.value = 0
+    dut.valid_len.value = 8  # full-length softmax (VEC_LEN = 8)
     dut.scores.value = 0
     for _ in range(5):
         await RisingEdge(dut.clk)
@@ -66,6 +67,7 @@ async def run_softmax(dut, scores_float):
     dut.start.value = 1
     await RisingEdge(dut.clk)
     dut.start.value = 0
+    dut.valid_len.value = 8  # full-length softmax (VEC_LEN = 8)
 
     # Wait for valid with timeout
     for cycle in range(TIMEOUT_CYCLES):

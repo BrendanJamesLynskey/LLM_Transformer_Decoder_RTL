@@ -64,6 +64,7 @@ module transformer_decoder_stream
   output reg signed [D_MODEL-1:0][DATA_WIDTH-1:0] k_cache_wr,
   output reg signed [D_MODEL-1:0][DATA_WIDTH-1:0] v_cache_wr,
   output reg   cache_wr_en,
+  input        cache_wr_done,
 
   // KV-Cache BRAM read interfaces
   output reg [6:0]              kcache_rd_pos,
@@ -132,7 +133,7 @@ module transformer_decoder_stream
     .wo_rd_addr(wo_rd_addr), .wo_rd_data(wo_rd_data), .wo_rd_en(wo_rd_en),
     // KV-cache
     .seq_pos(seq_pos),
-    .k_cache_wr(k_cache_wr), .v_cache_wr(v_cache_wr), .cache_wr_en(cache_wr_en),
+    .k_cache_wr(k_cache_wr), .v_cache_wr(v_cache_wr), .cache_wr_en(cache_wr_en), .cache_wr_done(cache_wr_done),
     .kcache_rd_pos(kcache_rd_pos), .kcache_rd_dim(kcache_rd_dim),
     .kcache_rd_data(kcache_rd_data),
     .vcache_rd_pos(vcache_rd_pos), .vcache_rd_dim(vcache_rd_dim),

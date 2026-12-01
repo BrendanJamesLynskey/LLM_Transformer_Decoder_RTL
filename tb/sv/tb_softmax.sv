@@ -9,6 +9,7 @@ module tb_softmax;
   localparam int VEC_LEN = 8;
 
   logic   clk, rst_n, start, valid;
+  logic [7:0] valid_len = VEC_LEN;  // full-length softmax
   logic signed [VEC_LEN-1:0][DATA_WIDTH-1:0] scores;
   logic signed [VEC_LEN-1:0][DATA_WIDTH-1:0] probs;
 

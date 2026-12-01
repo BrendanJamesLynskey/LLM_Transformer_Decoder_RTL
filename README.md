@@ -103,6 +103,37 @@ transformer_decoder          ← Top-level decoder block
 
 ---
 
+## Defects fixed
+
+Six defects in the attention and softmax path were found by building a bit-exact golden model of the RTL (a Python model that reproduces every intermediate value of the streaming decoder). Writing the model to match the RTL exactly exposed behaviour that did not match the intent of the code. All six are fixed in `rtl/`.
+
+| ID | Defect | Plain-words effect |
+|----|--------|--------------------|
+| D1 | The score loop started before the current token's K vector was written to the KV cache. | The current position scored against a stale K (the previous sequence's value, or uninitialised memory after power-up). A short wait for the KV write was added. |
+| D2 | Future positions were masked with -8.0 instead of being excluded, and softmax ran over all 128 slots. | The PWL exp clamps very negative inputs to a small non-zero value, so every masked slot kept weight. At position 0 the only valid weight was 0.33, not 1.0. Softmax now takes a `valid_len` input and covers only slots 0..seq_pos; masked slots are exactly 0. |
+| D3 | Operator precedence in the PWL exp: `a + (x+b) >>> n` parses as `(a + x + b) >>> n`. | The two middle ramps did not match their comments and the curve was discontinuous. Parenthesised. |
+| D4 | FFN bias adds wrapped instead of saturating. | Large pre-activations could flip sign. Now saturating, as in the residual adds. |
+| D5 | The attention score was truncated to Q8.8 and then scaled by 0.25 with a second truncation. | Up to 2 extra LSBs of score error. The scale is now applied in the accumulator before a single truncation. |
+| D6 | The reciprocal used only `exp_sum[15:0]`, and probabilities above `seq_pos` kept stale values. | No visible effect today (the sum never exceeds 32768); tidied alongside D2. The full-width sum is passed in and saturated, and masked probabilities are cleared. |
+
+Evidence from the golden model and the fixed RTL:
+
+- Bit-exact golden model against the RTL: 67 tokens over 4 weight seeds, 0 mismatches in every intermediate, plus a fresh seed with uninitialised KV memory, 0 mismatches.
+- At position 0 every head's softmax is exactly 1.0 on the current token.
+- Error against a float64 reference layer (16 positions, sd-0.1 weights): max 1.171 to 0.336, mean 0.160 to 0.065.
+- Cycles per token at position 0: 44,865 to 42,900. The per-position slope goes from 136 to 152 cycles, because softmax now covers only valid positions and there is a short KV-write wait.
+
+The golden model and its comparison scripts depend on files outside this repository and are not included. `scripts/verify_behavioral.py` was updated to the fixed softmax and masking behaviour, and the SystemVerilog and cocotb softmax testbenches drive the new `valid_len` port.
+
+### Known open limits
+
+Two accuracy limits remain and are not fixed here:
+
+- **D7:** `layer_norm.sv` computes the variance with a 16-bit product, which wraps when a centred value exceeds about 11.3 in magnitude. LayerNorm output is wrong for inputs with a large spread, such as a residual stream with outliers.
+- **D8:** the 4-segment PWL exp is coarse (max absolute error 0.365 at x = -0.996, and discontinuous at x = -1). It is now the largest remaining source of error against float attention.
+
+---
+
 ## Verification
 
 The project has **84 passing tests** across three verification tiers.

@@ -119,6 +119,7 @@ module multi_head_attention
     .clk    (clk),
     .rst_n  (rst_n),
     .start  (sm_start),
+    .valid_len (8'd128),
     .scores (sm_scores_in),
     .probs  (sm_probs_out),
     .valid  (sm_valid)

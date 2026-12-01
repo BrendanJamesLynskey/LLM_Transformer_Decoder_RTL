@@ -519,7 +519,7 @@ class SoftmaxUnit:
         Returns a 16-bit value r such that fp_mul(e, r) = (e << 8) / exp_sum.
         Mirrors compute_reciprocal() in softmax_unit.sv exactly.
         """
-        s = exp_sum & MASK_16
+        s = min(exp_sum, MASK_16)  # saturate the full-width sum to 16 bits
         if s <= 1:
             return 0x7FFF
 
@@ -553,20 +553,26 @@ class SoftmaxUnit:
             return 0x7FFF
         return result & MASK_16
 
-    def compute(self, scores: List[int]) -> List[int]:
-        """Run the full softmax FSM (matches RTL exactly)."""
+    def compute(self, scores: List[int], valid_len: int = None) -> List[int]:
+        """Run the full softmax FSM (matches RTL exactly).
+
+        Only slots 0..valid_len-1 take part (max, exp, sum, normalise);
+        masked slots come out as exactly 0.  valid_len defaults to the full
+        vector and is clamped to vec_len, as in the RTL.
+        """
         assert len(scores) == self.vec_len
+        n = self.vec_len if valid_len is None else min(valid_len, self.vec_len)
 
         # Stage 1: Find max
         max_val = sign_extend_16(scores[0])
-        for i in range(1, self.vec_len):
+        for i in range(1, n):
             s = sign_extend_16(scores[i])
             if s > max_val:
                 max_val = s
 
         # Stage 2: Subtract max and compute exp
         exp_vals = []
-        for i in range(self.vec_len):
+        for i in range(n):
             shifted = sign_extend_16(scores[i]) - max_val
             shifted_q = shifted & MASK_16
             exp_vals.append(self.approx_exp(shifted_q))
@@ -576,7 +582,7 @@ class SoftmaxUnit:
         for e in exp_vals:
             exp_sum += sign_extend_16(e)  # They should all be positive
 
-        # Stage 4: Reciprocal (replaces division)
+        # Stage 4: Reciprocal (replaces division); full-width sum, saturated
         recip = self._compute_reciprocal(exp_sum)
 
         # Stage 5: Normalise via multiply
@@ -586,6 +592,7 @@ class SoftmaxUnit:
                 probs.append(fp_mul(e, recip))
             else:
                 probs.append(0)
+        probs.extend([0] * (self.vec_len - n))  # masked slots are exactly 0
 
         return probs
 
@@ -932,7 +939,6 @@ def test_decoder_integration():
     seq_pos = 0
 
     # Compute attention scores per head, then apply softmax
-    NEG_INF = to_q88(-8.0)  # -8.0 in Q8.8 — within PWL exp range, avoids overflow
     SCALE_Q88 = to_q88(0.25)  # 1/sqrt(d_head=4) = 0.5... but matches RTL: 0x0040
 
     head_probs_all = []
@@ -948,23 +954,24 @@ def test_decoder_integration():
                 score = fp_mul((dot >> FRAC_BITS) & MASK_16, SCALE_Q88)
                 head_scores.append(score)
             else:
-                head_scores.append(NEG_INF)
+                head_scores.append(0)  # masked slot, not read by softmax
 
-        # Apply softmax (matches RTL softmax_unit)
-        probs = sm.compute(head_scores)
+        # Apply softmax over valid positions only (matches RTL softmax_unit)
+        probs = sm.compute(head_scores, valid_len=seq_pos + 1)
         head_probs_all.append(probs)
         probs_f = [from_q88(p) for p in probs]
         print(f"  Head {h} softmax probs[0:4]: {[f'{p:.4f}' for p in probs_f[:4]]}")
 
     # At position 0, softmax over a single valid score should yield ~1.0
     prob0_h0 = from_q88(head_probs_all[0][0])
-    res.check(prob0_h0 > 0.8,
-              f"Position 0: softmax([score]) ~ 1.0 (got {prob0_h0:.4f})")
+    # (fixed behaviour: exactly 1.0 for every head, masked slots exactly 0)
+    res.check(all(hp[0] == 0x0100 for hp in head_probs_all),
+              f"Position 0: softmax([score]) == 1.0 for every head (got {prob0_h0:.4f})")
 
-    # Future positions should be near zero
+    # Future positions are masked and come out as exactly 0
     prob_future = from_q88(head_probs_all[0][1])
-    res.check(prob_future < 0.05,
-              f"Future position prob ~ 0.0 (got {prob_future:.4f})")
+    res.check(prob_future == 0.0,
+              f"Future position prob == 0.0 (got {prob_future:.4f})")
 
     # Weighted sum: out_h = sum_t(probs[t] * V_h[t])
     head_out = []
@@ -1059,8 +1066,8 @@ def test_decoder_integration():
                 score = fp_mul((dot >> FRAC_BITS) & MASK_16, SCALE_Q88)
                 head_scores2.append(score)
             else:
-                head_scores2.append(NEG_INF)
-        probs2 = sm.compute(head_scores2)
+                head_scores2.append(0)  # masked slot, not read by softmax
+        probs2 = sm.compute(head_scores2, valid_len=seq_pos + 1)
         head_probs2.append(probs2)
 
     # Softmax over 2 valid positions: both should have non-zero probability
@@ -1075,8 +1082,8 @@ def test_decoder_integration():
 
     # Future positions still near zero
     p_future2 = from_q88(head_probs2[0][2])
-    res.check(p_future2 < 0.05,
-              f"Future position still ~ 0.0 (got {p_future2:.4f})")
+    res.check(p_future2 == 0.0,
+              f"Future position still == 0.0 (got {p_future2:.4f})")
 
     return res.summary("Decoder Integration")
 
